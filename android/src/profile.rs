@@ -59,7 +59,7 @@ pub fn bind(ui: &App, player: &Player) {
     p.set_updates(c.check_updates);
     p.set_eq_on(c.eq_on);
     p.set_eq_preset(c.eq_preset.min(eq::PRESETS.len() - 1) as i32);
-    p.set_eq_gains(gains_model(&c.eq_gains));
+    p.set_eq_gains(gains_model(c.eq_gains[..10].try_into().unwrap_or(&[0.0; 10])));
     let names: Vec<SharedString> = eq::PRESETS.iter().map(|(n, _)| (*n).into()).collect();
     p.set_eq_presets(ModelRc::from(Rc::new(VecModel::from(names))));
     p.set_version(env!("CARGO_PKG_VERSION").into());
@@ -67,7 +67,7 @@ pub fn bind(ui: &App, player: &Player) {
     api::ADD_TO_END.store(c.add_to_end, Relaxed);
     player.send(Cmd::AllowExplicit(c.allow_explicit));
     player.send(Cmd::Crossfade(c.crossfade()));
-    player.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains);
+    player.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains, &c.eq_freqs, &c.eq_q);
     if c.check_updates {
         check_updates(ui);
     }
@@ -119,7 +119,7 @@ pub fn bind(ui: &App, player: &Player) {
         let Some(ui) = weak.upgrade() else { return };
         let mut c = Config::load();
         c.eq_on = ui.global::<Prof>().get_eq_on();
-        pl.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains);
+        pl.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains, &c.eq_freqs, &c.eq_q);
         c.save();
     });
 
@@ -133,7 +133,7 @@ pub fn bind(ui: &App, player: &Player) {
         let p = ui.global::<Prof>();
         p.get_eq_gains().set_row_data(i as usize, *g);
         p.set_eq_preset(0);
-        pl.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains);
+        pl.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains, &c.eq_freqs, &c.eq_q);
         c.save();
     });
 
@@ -145,12 +145,14 @@ pub fn bind(ui: &App, player: &Player) {
         c.eq_preset = i;
         // «Своя настройка» оставляет то, что накручено руками.
         if i > 0 {
-            c.eq_gains = eq::PRESETS[i].1;
+            c.eq_gains = eq::preset_gains(i);
+            c.eq_freqs = eq::FREQS;
+            c.eq_q = [eq::DEFAULT_Q; eq::BANDS];
         }
         let p = ui.global::<Prof>();
         p.set_eq_preset(i as i32);
-        p.set_eq_gains(gains_model(&c.eq_gains));
-        pl.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains);
+        p.set_eq_gains(gains_model(c.eq_gains[..10].try_into().unwrap_or(&[0.0; 10])));
+        pl.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains, &c.eq_freqs, &c.eq_q);
         c.save();
     });
 

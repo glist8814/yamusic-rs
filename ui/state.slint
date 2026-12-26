@@ -13,6 +13,8 @@ export global T {
     }
 }
 
+export struct EqPoint { x: float, y: float, label: string }
+
 export global App {
     in-out property <Page> page: Page.wave;
     in property <bool> maximized;
@@ -306,6 +308,11 @@ export global App {
     in property <[float]> eq-gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     in property <int> eq-preset: 1;
     in property <[string]> eq-presets;
+    in property <[EqPoint]> eq-points;
+    in property <string> eq-curve;
+    callback eq-set-point(int, float, float);
+    callback eq-change-q(int, float);
+    callback eq-reset-point(int);
     callback set-quality(int);
     callback eq-toggle();
     callback eq-set-band(int, float);

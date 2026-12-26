@@ -1,4 +1,4 @@
-//! Эквалайзер из «Настроек звука»: предусиление и 10 пиковых фильтров ±12 дБ.
+//! Эквалайзер из «Настроек звука»: предусиление и 11 параметрических пиковых фильтров ±12 дБ.
 
 use rodio::source::SeekError;
 use rodio::Source;
@@ -7,7 +7,38 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const FREQS: [f32; 10] = [60.0, 170.0, 310.0, 600.0, 1000.0, 3000.0, 6000.0, 12000.0, 14000.0, 16000.0];
+pub const BANDS: usize = 11;
+
+/// Частоты по умолчанию. Последняя полоса (30 Гц) добавлена в конец, чтобы старые
+/// настройки и пресеты из 10 значений остались на своих местах.
+pub const FREQS: [f32; BANDS] = [60.0, 170.0, 310.0, 600.0, 1000.0, 3000.0, 6000.0, 12000.0, 14000.0, 16000.0, 30.0];
+pub const DEFAULT_Q: f32 = 1.4;
+pub const FREQ_RANGE: (f32, f32) = (20.0, 20000.0);
+pub const Q_RANGE: (f32, f32) = (0.2, 10.0);
+/// Частота, для которой рисуется кривая на графике.
+const GRAPH_RATE: f32 = 48_000.0;
+
+/// Усиления пресета для всех полос: добавленная полоса в пресетах нулевая.
+pub fn preset_gains(i: usize) -> [f32; BANDS] {
+    let mut out = [0.0; BANDS];
+    out[..10].copy_from_slice(&PRESETS[i.min(PRESETS.len() - 1)].1);
+    out
+}
+
+/// Суммарное усиление всех полос на частоте `freq`, дБ.
+pub fn response_db(freq: f32, gains: &[f32; BANDS], freqs: &[f32; BANDS], qs: &[f32; BANDS]) -> f32 {
+    let w = 2.0 * std::f32::consts::PI * freq / GRAPH_RATE;
+    let (c1, s1) = (w.cos(), w.sin());
+    let (c2, s2) = ((2.0 * w).cos(), (2.0 * w).sin());
+    (0..BANDS)
+        .map(|i| {
+            let f = Biquad::peaking(freqs[i], gains[i], qs[i], GRAPH_RATE);
+            let num = (f.b0 + f.b1 * c1 + f.b2 * c2).powi(2) + (f.b1 * s1 + f.b2 * s2).powi(2);
+            let den = (1.0 + f.a1 * c1 + f.a2 * c2).powi(2) + (f.a1 * s1 + f.a2 * s2).powi(2);
+            10.0 * (num / den).log10()
+        })
+        .sum()
+}
 
 /// Пресеты в порядке выпадающего списка. Первый — «Своя настройка».
 pub const PRESETS: [(&str, [f32; 10]); 19] = [
@@ -36,7 +67,9 @@ pub const PRESETS: [(&str, [f32; 10]); 19] = [
 pub struct EqParams {
     on: AtomicBool,
     preamp: AtomicU32,
-    gains: [AtomicU32; 10],
+    gains: [AtomicU32; BANDS],
+    freqs: [AtomicU32; BANDS],
+    qs: [AtomicU32; BANDS],
     version: AtomicU64,
 }
 
@@ -46,6 +79,8 @@ impl Default for EqParams {
             on: AtomicBool::new(false),
             preamp: AtomicU32::new(1.0f32.to_bits()),
             gains: Default::default(),
+            freqs: std::array::from_fn(|i| AtomicU32::new(FREQS[i].to_bits())),
+            qs: std::array::from_fn(|_| AtomicU32::new(DEFAULT_Q.to_bits())),
             version: AtomicU64::new(1),
         }
     }
@@ -53,11 +88,17 @@ impl Default for EqParams {
 
 impl EqParams {
     /// `preamp` — множитель громкости 0,5…1,5, `gains` — дБ по полосам.
-    pub fn set(&self, on: bool, preamp: f32, gains: &[f32; 10]) {
+    pub fn set(&self, on: bool, preamp: f32, gains: &[f32; BANDS], freqs: &[f32; BANDS], qs: &[f32; BANDS]) {
         self.on.store(on, Ordering::Relaxed);
         self.preamp.store(preamp.to_bits(), Ordering::Relaxed);
         for (a, g) in self.gains.iter().zip(gains) {
             a.store(g.to_bits(), Ordering::Relaxed);
+        }
+        for (a, f) in self.freqs.iter().zip(freqs) {
+            a.store(f.clamp(FREQ_RANGE.0, FREQ_RANGE.1).to_bits(), Ordering::Relaxed);
+        }
+        for (a, q) in self.qs.iter().zip(qs) {
+            a.store(q.clamp(Q_RANGE.0, Q_RANGE.1).to_bits(), Ordering::Relaxed);
         }
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -74,10 +115,11 @@ struct Biquad {
 
 impl Biquad {
     /// Пиковый фильтр по RBJ Audio EQ Cookbook, добротность 1,4 — примерно октава.
-    fn peaking(freq: f32, gain_db: f32, rate: f32) -> Biquad {
+    /// Чем больше `q`, тем уже полоса.
+    fn peaking(freq: f32, gain_db: f32, q: f32, rate: f32) -> Biquad {
         let a = 10f32.powf(gain_db / 40.0);
         let w0 = 2.0 * std::f32::consts::PI * (freq.min(rate * 0.45)) / rate;
-        let alpha = w0.sin() / (2.0 * 1.4);
+        let alpha = w0.sin() / (2.0 * q);
         let cos = w0.cos();
         let a0 = 1.0 + alpha / a;
         Biquad {
@@ -143,6 +185,10 @@ struct Band {
     gain: Ramp,
     filter: Biquad,
     built: f32,
+    freq: f32,
+    q: f32,
+    /// Частота или ширина поменялись: фильтр надо пересчитать.
+    dirty: bool,
 }
 
 impl Band {
@@ -151,6 +197,9 @@ impl Band {
             gain: Ramp::new(0.0),
             filter: Biquad { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 },
             built: 0.0,
+            freq: 1000.0,
+            q: DEFAULT_Q,
+            dirty: true,
         }
     }
 }
@@ -163,9 +212,9 @@ pub struct Eq<S> {
     preamp: Ramp,
     /// Кадров с начала трека: часы для рамп, перемотка их не двигает.
     frame: u64,
-    bands: [Band; 10],
+    bands: [Band; BANDS],
     /// Состояние фильтров: [канал][полоса] = (x1, x2, y1, y2).
-    state: Vec<[[f32; 4]; 10]>,
+    state: Vec<[[f32; 4]; BANDS]>,
     ch: usize,
     count: u32,
 }
@@ -213,9 +262,20 @@ impl<S: Source<Item = f32>> Eq<S> {
                 band.gain.to.push_back((at, gain));
             }
         }
+        self.load_shape();
         let channels = self.inner.channels().max(1) as usize;
         if self.state.len() != channels {
-            self.state = vec![[[0.0; 4]; 10]; channels];
+            self.state = vec![[[0.0; 4]; BANDS]; channels];
+        }
+    }
+
+    fn load_shape(&mut self) {
+        for (i, band) in self.bands.iter_mut().enumerate() {
+            let freq = f32::from_bits(self.params.freqs[i].load(Ordering::Relaxed));
+            let q = f32::from_bits(self.params.qs[i].load(Ordering::Relaxed));
+            if freq != band.freq || q != band.q {
+                (band.freq, band.q, band.dirty) = (freq, q, true);
+            }
         }
     }
 
@@ -226,20 +286,22 @@ impl<S: Source<Item = f32>> Eq<S> {
         for (i, band) in self.bands.iter_mut().enumerate() {
             let gain = f32::from_bits(self.params.gains[i].load(Ordering::Relaxed));
             band.gain = Ramp { from: (Some(self.frame), gain), to: VecDeque::new() };
-            band.filter = Biquad::peaking(FREQS[i], gain, rate);
+            band.filter = Biquad::peaking(band.freq, gain, band.q, rate);
             band.built = gain;
+            band.dirty = false;
         }
     }
 
     fn update_bands(&mut self) {
         let rate = self.rate();
-        for (i, band) in self.bands.iter_mut().enumerate() {
+        for band in &mut self.bands {
             let gain = band.gain.at(self.frame);
-            if (gain - band.built).abs() < 1e-3 {
+            if !band.dirty && (gain - band.built).abs() < 1e-3 {
                 continue;
             }
-            band.filter = Biquad::peaking(FREQS[i], gain, rate);
+            band.filter = Biquad::peaking(band.freq, gain, band.q, rate);
             band.built = gain;
+            band.dirty = false;
         }
     }
 }
@@ -300,7 +362,7 @@ impl<S: Source<Item = f32>> Source for Eq<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.state.fill([[0.0; 4]; 10]);
+        self.state.fill([[0.0; 4]; BANDS]);
         self.ch = 0;
         self.inner.try_seek(pos)
     }
@@ -341,7 +403,7 @@ mod tests {
     #[test]
     fn new_track_starts_at_current_preamp() {
         let params = Arc::new(EqParams::default());
-        params.set(true, 0.5, &[0.0; 10]);
+        params.set(true, 0.5, &[0.0; BANDS], &FREQS, &[DEFAULT_Q; BANDS]);
         let src = rodio::source::SineWave::new(440.0).take_duration(Duration::from_millis(50));
         let mut eq = Eq::new(src, params);
         assert_eq!(eq.preamp.at(eq.frame), 0.5);
@@ -363,7 +425,7 @@ mod tests {
     #[test]
     fn disabled_eq_does_not_limit() {
         let params = Arc::new(EqParams::default());
-        params.set(false, 1.5, &[12.0; 10]);
+        params.set(false, 1.5, &[12.0; BANDS], &FREQS, &[DEFAULT_Q; BANDS]);
         let src = rodio::buffer::SamplesBuffer::new(1, 44_100, vec![1.2, -1.2]);
         let mut eq = Eq::new(src, params);
         assert_eq!(eq.next(), Some(1.2));
@@ -373,7 +435,7 @@ mod tests {
     #[test]
     fn enabled_eq_rounds_a_peak_instead_of_flattening_it() {
         let params = Arc::new(EqParams::default());
-        params.set(true, 1.5, &[0.0; 10]);
+        params.set(true, 1.5, &[0.0; BANDS], &FREQS, &[DEFAULT_Q; BANDS]);
         let rate = 44_100u32;
         let samples: Vec<f32> = (0..rate).map(|n| (std::f32::consts::TAU * 440.0 * n as f32 / rate as f32).sin()).collect();
         let src = rodio::buffer::SamplesBuffer::new(1, rate, samples);
@@ -386,7 +448,7 @@ mod tests {
     #[test]
     fn band_gain_follows_the_preamp_ramp() {
         let params = Arc::new(EqParams::default());
-        params.set(true, 1.0, &[0.0; 10]);
+        params.set(true, 1.0, &[0.0; BANDS], &FREQS, &[DEFAULT_Q; BANDS]);
         let rate = 44_100u32;
         let samples: Vec<f32> = (0..rate * 2)
             .map(|n| 0.05 * (std::f32::consts::TAU * 1000.0 * n as f32 / rate as f32).sin())
@@ -396,9 +458,9 @@ mod tests {
             eq.next();
         }
         let quiet = peak_of(&mut eq, 200);
-        let mut gains = [0.0; 10];
+        let mut gains = [0.0; BANDS];
         gains[4] = 12.0;
-        params.set(true, 1.0, &gains);
+        params.set(true, 1.0, &gains, &FREQS, &[DEFAULT_Q; BANDS]);
         // Настройки подхватываются раз в 2048 сэмплов, затем полоса только начинает рампу.
         for _ in 0..2048 {
             eq.next();
@@ -414,5 +476,17 @@ mod tests {
 
     fn peak_of(eq: &mut impl Iterator<Item = f32>, n: usize) -> f32 {
         (0..n).filter_map(|_| eq.next()).fold(0.0, |peak, sample| peak.max(sample.abs()))
+    }
+
+    #[test]
+    fn response_peaks_at_band_frequency() {
+        let mut gains = [0.0; BANDS];
+        gains[4] = 6.0;
+        let q = [DEFAULT_Q; BANDS];
+        assert!((response_db(1000.0, &gains, &FREQS, &q) - 6.0).abs() < 0.05);
+        assert!(response_db(60.0, &gains, &FREQS, &q).abs() < 0.2);
+        // Уже полоса — меньше задевает соседние частоты.
+        let narrow = [8.0; BANDS];
+        assert!(response_db(1500.0, &gains, &FREQS, &narrow) < response_db(1500.0, &gains, &FREQS, &q));
     }
 }

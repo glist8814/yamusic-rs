@@ -41,7 +41,10 @@ pub struct Config {
     pub eq_on: bool,
     pub eq_preset: usize,
     pub eq_preamp: f32,
-    pub eq_gains: [f32; 10],
+    #[serde(deserialize_with = "eq_gains")]
+    pub eq_gains: [f32; 11],
+    pub eq_freqs: [f32; 11],
+    pub eq_q: [f32; 11],
     /// Язык интерфейса Яндекса: ru, en, uz, kk — уходит в Accept-Language.
     pub lang: String,
     pub navbar_collapsed: bool,
@@ -114,7 +117,9 @@ impl Default for Config {
             eq_on: false,
             eq_preset: 1,
             eq_preamp: 1.0,
-            eq_gains: [0.0; 10],
+            eq_gains: [0.0; 11],
+            eq_freqs: crate::audio::eq::FREQS,
+            eq_q: [crate::audio::eq::DEFAULT_Q; 11],
             lang: "ru".into(),
             navbar_collapsed: false,
             hide_nav_trends: false,
@@ -142,6 +147,17 @@ impl Default for Config {
             hotkeys: Default::default(),
         }
     }
+}
+
+/// Старый конфиг хранит 10 полос, новый — 11.
+fn eq_gains<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f32; 11], D::Error> {
+    let v = Vec::<f32>::deserialize(d)?;
+    if v.len() != 10 && v.len() != 11 {
+        return Err(serde::de::Error::invalid_length(v.len(), &"10 или 11 полос"));
+    }
+    let mut out = [0.0; 11];
+    out[..v.len()].copy_from_slice(&v);
+    Ok(out)
 }
 
 /// Платформенный адаптер хранилища секретов.

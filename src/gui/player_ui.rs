@@ -1,5 +1,6 @@
 //! Синхронизация плеера с интерфейсом: нижняя панель, очередь, эквалайзер, тосты и трейлеры.
 
+use yamusic_core::audio::eq::{response_db, BANDS, DEFAULT_Q, FREQS, FREQ_RANGE, Q_RANGE};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use yamusic_core::fmt::mmss;
 use yamusic_core::player::{After, Cmd, ListKind, Player, Repeat, Source, Status};
 use yamusic_core::player::trailer::{Tick, Trailer};
 
-use super::{with_ctx, App, CTX, Ctx, Icons, Page};
+use super::{with_ctx, App, CTX, Ctx, EqPoint, Icons, Page};
 use super::shell::notifier;
 
 thread_local! {
@@ -426,20 +427,23 @@ impl Ctx {
         let app = ui.global::<App>();
         let st = self.st.borrow();
         let c = &st.cfg;
-        self.player.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains);
+        self.player.eq.set(c.eq_on, c.eq_preamp, &c.eq_gains, &c.eq_freqs, &c.eq_q);
+        sync_eq_points(&app, c);
         app.set_eq_on(c.eq_on);
         app.set_eq_preamp(c.eq_preamp);
         app.set_eq_preset(c.eq_preset.min(yamusic_core::audio::eq::PRESETS.len() - 1) as i32);
         let gains = app.get_eq_gains();
-        if gains.row_count() == c.eq_gains.len() {
+        // Классическое окно показывает прежние 10 ползунков.
+        let shown = &c.eq_gains[..10];
+        if gains.row_count() == shown.len() {
             // Замена модели пересоздаёт ползунки и прерывает захват указателя.
-            for (i, &gain) in c.eq_gains.iter().enumerate() {
+            for (i, &gain) in shown.iter().enumerate() {
                 if gains.row_data(i) != Some(gain) {
                     gains.set_row_data(i, gain);
                 }
             }
         } else {
-            app.set_eq_gains(ModelRc::from(Rc::new(VecModel::from(c.eq_gains.to_vec()))));
+            app.set_eq_gains(ModelRc::from(Rc::new(VecModel::from(shown.to_vec()))));
         }
         app.set_quality(c.quality as i32);
         yamusic_core::api::QUALITY.store(c.quality, std::sync::atomic::Ordering::Relaxed);
@@ -692,6 +696,56 @@ pub(super) fn bind(app: &App, player: &Player) {
             c.apply_eq();
         })
     });
+    app.on_eq_set_point(|i, x, y| {
+        with_ctx(|c| {
+            {
+                let mut st = c.st.borrow_mut();
+                let i = i.max(0) as usize;
+                if i >= BANDS {
+                    return;
+                }
+                let freq = x_to_freq(x).round();
+                let gain = ((0.5 - y.clamp(0.0, 1.0)) * 2.0 * GRAPH_DB * 10.0).round() / 10.0;
+                let gain = gain.clamp(-12.0, 12.0);
+                if st.cfg.eq_freqs[i] == freq && st.cfg.eq_gains[i] == gain {
+                    return;
+                }
+                st.cfg.eq_freqs[i] = freq;
+                st.cfg.eq_gains[i] = gain;
+                st.cfg.eq_preset = 0;
+            }
+            c.apply_eq();
+        })
+    });
+    app.on_eq_change_q(|i, notches| {
+        with_ctx(|c| {
+            {
+                let mut st = c.st.borrow_mut();
+                let Some(q) = st.cfg.eq_q.get_mut(i.max(0) as usize) else { return };
+                // Одно деление колеса — 15%; тачпад шлёт много мелких шагов.
+                let k = 1.15f32.powf(notches.clamp(-1.0, 1.0));
+                *q = ((*q * k).clamp(Q_RANGE.0, Q_RANGE.1) * 1000.0).round() / 1000.0;
+                st.cfg.eq_preset = 0;
+            }
+            c.apply_eq();
+        })
+    });
+    app.on_eq_reset_point(|i| {
+        with_ctx(|c| {
+            {
+                let mut st = c.st.borrow_mut();
+                let i = i.max(0) as usize;
+                if i >= BANDS {
+                    return;
+                }
+                st.cfg.eq_gains[i] = 0.0;
+                st.cfg.eq_freqs[i] = FREQS[i];
+                st.cfg.eq_q[i] = DEFAULT_Q;
+                st.cfg.eq_preset = 0;
+            }
+            c.apply_eq();
+        })
+    });
     app.on_eq_set_preamp(|v| {
         with_ctx(|c| {
             let gain = (v * 20.0).round() / 20.0;
@@ -709,7 +763,9 @@ pub(super) fn bind(app: &App, player: &Player) {
                 let mut st = c.st.borrow_mut();
                 st.cfg.eq_preset = i;
                 if i > 0 {
-                    st.cfg.eq_gains = yamusic_core::audio::eq::PRESETS[i].1;
+                    st.cfg.eq_gains = yamusic_core::audio::eq::preset_gains(i);
+                    st.cfg.eq_freqs = FREQS;
+                    st.cfg.eq_q = [DEFAULT_Q; BANDS];
                     st.cfg.eq_preamp = 1.0;
                 }
             }
@@ -758,4 +814,48 @@ pub(super) fn bind(app: &App, player: &Player) {
         yamusic_core::audio::eq::PRESETS.iter().map(|p| SharedString::from(p.0)).collect::<Vec<_>>(),
     ))));
     with_ctx(|c| c.apply_eq());
+}
+
+/// Размах графика по вертикали, дБ.
+const GRAPH_DB: f32 = 15.0;
+
+/// Положение на графике (0…1) в частоту по логарифмической шкале и обратно.
+fn x_to_freq(x: f32) -> f32 {
+    FREQ_RANGE.0 * (FREQ_RANGE.1 / FREQ_RANGE.0).powf(x.clamp(0.0, 1.0))
+}
+
+fn freq_to_x(f: f32) -> f32 {
+    (f / FREQ_RANGE.0).ln() / (FREQ_RANGE.1 / FREQ_RANGE.0).ln()
+}
+
+/// Точки и кривая графика эквалайзера.
+fn sync_eq_points(app: &App, c: &yamusic_core::config::Config) {
+    let points: Vec<EqPoint> = (0..BANDS)
+        .map(|i| {
+            let (f, g) = (c.eq_freqs[i], c.eq_gains[i]);
+            let name = if f >= 1000.0 { format!("{:.2} кГц", f / 1000.0) } else { format!("{f:.0} Гц") };
+            EqPoint {
+                x: freq_to_x(f),
+                y: 0.5 - g / (2.0 * GRAPH_DB),
+                label: format!("{name}   {g:+.1} дБ   Q {:.2}", c.eq_q[i]).into(),
+            }
+        })
+        .collect();
+    let model = app.get_eq_points();
+    if model.row_count() == points.len() {
+        for (i, p) in points.into_iter().enumerate() {
+            model.set_row_data(i, p);
+        }
+    } else {
+        app.set_eq_points(ModelRc::from(Rc::new(VecModel::from(points))));
+    }
+    // Кривая в координатах 1000 × 300.
+    let mut curve = String::new();
+    for step in 0..=200 {
+        let x = step as f32 / 200.0;
+        let db = response_db(x_to_freq(x), &c.eq_gains, &c.eq_freqs, &c.eq_q);
+        let y = (0.5 - db / (2.0 * GRAPH_DB)).clamp(0.0, 1.0) * 300.0;
+        curve.push_str(&format!("{} {:.1} {:.1} ", if step == 0 { "M" } else { "L" }, x * 1000.0, y));
+    }
+    app.set_eq_curve(curve.into());
 }
